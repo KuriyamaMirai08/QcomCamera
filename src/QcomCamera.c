@@ -337,19 +337,21 @@ static VOID CamProbeHardware(VOID)
         (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
         CamMapStreamingMmio();
     }
+    BOOLEAN sharedDmaOk = cam_stream_prealloc_shared_dma();
 
     BOOLEAN rearOk  = (g_CamBringup.rear_err == 0U && g_CamBringup.rear_id == 0x38E1U);
     BOOLEAN frontOk = (g_CamBringup.front_err == 0U && ((g_CamBringup.front_id >> 8) == 0x5632U));
 
     (VOID)RtlStringCbPrintfA(
         logBuf, sizeof(logBuf),
-        "=== WinQcomCamera v4.4.4 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream 40-bit DMA + SMMU Bypass + Cache-Coherent Rear S5KJN1 + Front OV32D40) ===\r\n"
+        "=== WinQcomCamera v4.4.5 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Boot-Prealloc Shared DMA + 40-bit PA + SMMU Bypass Rear S5KJN1 + Front OV32D40) ===\r\n"
         "RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
         "GCC_BCR=0x%08x GCC_CAM_AHB=0x%08x GCC_CAM_XO=0x%08x GCC_HF_AXI=0x%08x\r\n"
         "TITAN_GDSC=0x%08x TITAN_CFG=0x%08x PLL0_MODE=0x%08x PLL2_MODE=0x%08x CCI_37M5=%u\r\n"
         "CPAS_AHB=0x%08x CAMNOC_AXI=0x%08x CCI0_CBCR=0x%08x CCI1_CBCR=0x%08x MCLK2=0x%08x MCLK4=0x%08x\r\n"
         "STREAM_CLKS: CSID=0x%08x IFE_LITE=0x%08x CSIPHY3=0x%08x CSIPHY4=0x%08x\r\n"
         "IRQ_CONNECT: CSID_LITE0(vec=0x%x)=0x%08x CSID_LITE1(vec=0x%x)=0x%08x\r\n"
+        "SHARED_DMA: ok=%u sz=%u pa0=0x%llx pa1=0x%llx\r\n"
         "CCI0_VER=0x%08x(rst=%u) CCI1_VER=0x%08x(rst=%u)\r\n"
         "REAR_S5KJN1(CCI0_M1@0x10): probed=%u id=0x%04x err=0x%08x (exp=0x38E1)\r\n"
         "FRONT_OV32D40(CCI1_M1@0x10): probed=%u id=0x%06x err=0x%08x (exp=0x563244)\r\n"
@@ -362,6 +364,8 @@ static VOID CamProbeHardware(VOID)
         g_CamBringup.cci0_cbcr, g_CamBringup.cci1_cbcr, g_CamBringup.mclk2_cbcr, g_CamBringup.mclk4_cbcr,
         g_CamBringup.csid_cbcr, g_CamBringup.ife_lite_cbcr, g_CamBringup.csiphy3_cbcr, g_CamBringup.csiphy4_cbcr,
         g_CamIrqVec[0], (uint32_t)g_CamIrqConnectSt[0], g_CamIrqVec[1], (uint32_t)g_CamIrqConnectSt[1],
+        sharedDmaOk ? 1u : 0u, g_CamSharedDmaSz,
+        (unsigned long long)g_CamSharedDmaPa[0], (unsigned long long)g_CamSharedDmaPa[1],
         g_CamBringup.cci0_ver, g_CamBringup.cci0_rst_ok,
         g_CamBringup.cci1_ver, g_CamBringup.cci1_rst_ok,
         rearOk ? 1u : 0u, g_CamBringup.rear_id, g_CamBringup.rear_err,
@@ -751,6 +755,7 @@ static VOID CamDeviceStop(PKSDEVICE Device, PIRP Irp)
         KeReleaseMutex(&g_CamPowerLock, FALSE);
     }
     CamUnmapStreamingMmio();
+    cam_stream_free_all_dma(g_CamStream);
 }
 
 static VOID CamDeviceSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVICE_POWER_STATE From)

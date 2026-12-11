@@ -105,6 +105,7 @@ typedef struct _CAM_STREAM_HW {
     uint8_t           *dma_va[2];
     uint64_t           dma_pa[2];
     uint32_t           dma_alloc_sz;
+    BOOLEAN            dma_shared;
 
     volatile LONG      streaming;
     volatile LONG      rst_done;
@@ -286,32 +287,128 @@ static void cam_smmu_ensure_bypass(void) {
     MmUnmapIoSpace((PVOID)smmu, smmuSz);
 }
 
-static BOOLEAN cam_stream_alloc_dma(CAM_STREAM_HW *hw) {
-    if (hw->dma_va[0] && hw->dma_va[1]) return TRUE;
-    uint32_t sz = (hw->raw_bytes + 4095U) & ~4095U;
+#define CAM_SHARED_DMA_BYTES ((CAM_REAR_RAW_BYTES + 4095U) & ~4095U)
+static uint8_t      *g_CamSharedDmaVa[2] = { NULL, NULL };
+static uint64_t      g_CamSharedDmaPa[2] = { 0ULL, 0ULL };
+static uint32_t      g_CamSharedDmaSz    = 0U;
+static volatile LONG g_CamSharedDmaOwner = 0; /* 0=free, 1=Rear, 2=Front */
+
+static BOOLEAN cam_alloc_contig_pair(uint32_t sz, uint8_t *out_va[2], uint64_t out_pa[2]) {
     PHYSICAL_ADDRESS lo, hi, bd;
     lo.QuadPart = 0;
     /* VFE_BUS_WM_IMAGE_ADDR stores (pa >> 8) as 32-bit -> supports full 40-bit PA (1 TB)!
      * Restricting to <4GB (0xFFFFFFFF) fails on 8/12GB SM8550 because low 2GB DRAM is crowded. */
     hi.QuadPart = 0x000000FFFFFFFFFFLL;
     bd.QuadPart = 0;
+    out_va[0] = out_va[1] = NULL;
+    out_pa[0] = out_pa[1] = 0ULL;
     for (int i = 0; i < 2; i++) {
-        if (!hw->dma_va[i]) {
-            PVOID va = MmAllocateContiguousMemorySpecifyCache(sz, lo, hi, bd, MmCached);
-            if (!va) return FALSE;
-            uint64_t pa = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
-            if (!pa || (pa & 0xFFULL) || pa + sz > 0x0000010000000000ULL) {
-                MmFreeContiguousMemorySpecifyCache(va, sz, MmCached);
-                return FALSE;
+        PVOID va = MmAllocateContiguousMemorySpecifyCache(sz, lo, hi, bd, MmCached);
+        if (!va) {
+            if (i == 1 && out_va[0]) {
+                MmFreeContiguousMemorySpecifyCache(out_va[0], sz, MmCached);
+                out_va[0] = NULL;
+                out_pa[0] = 0ULL;
             }
-            RtlZeroMemory(va, sz);
-            cam_dcache_clean_inv(va, sz);
-            hw->dma_va[i] = (uint8_t *)va;
-            hw->dma_pa[i] = pa;
+            return FALSE;
+        }
+        uint64_t pa = (uint64_t)MmGetPhysicalAddress(va).QuadPart;
+        if (!pa || (pa & 0xFFULL) || pa + sz > 0x0000010000000000ULL) {
+            MmFreeContiguousMemorySpecifyCache(va, sz, MmCached);
+            if (i == 1 && out_va[0]) {
+                MmFreeContiguousMemorySpecifyCache(out_va[0], sz, MmCached);
+                out_va[0] = NULL;
+                out_pa[0] = 0ULL;
+            }
+            return FALSE;
+        }
+        RtlZeroMemory(va, sz);
+        cam_dcache_clean_inv(va, sz);
+        out_va[i] = (uint8_t *)va;
+        out_pa[i] = pa;
+    }
+    return TRUE;
+}
+
+static BOOLEAN cam_stream_prealloc_shared_dma(void) {
+    if (g_CamSharedDmaVa[0] && g_CamSharedDmaVa[1]) return TRUE;
+    if (cam_alloc_contig_pair(CAM_SHARED_DMA_BYTES, g_CamSharedDmaVa, g_CamSharedDmaPa)) {
+        g_CamSharedDmaSz = CAM_SHARED_DMA_BYTES;
+        return TRUE;
+    }
+    return FALSE;
+}
+
+static void cam_stream_free_all_dma(CAM_STREAM_HW streams[2]) {
+    for (int s = 0; s < 2; s++) {
+        if (!streams[s].dma_shared) {
+            for (int i = 0; i < 2; i++) {
+                if (streams[s].dma_va[i] && streams[s].dma_alloc_sz) {
+                    MmFreeContiguousMemorySpecifyCache(streams[s].dma_va[i], streams[s].dma_alloc_sz, MmCached);
+                }
+            }
+        }
+        streams[s].dma_va[0] = streams[s].dma_va[1] = NULL;
+        streams[s].dma_pa[0] = streams[s].dma_pa[1] = 0ULL;
+        streams[s].dma_alloc_sz = 0U;
+        streams[s].dma_shared = FALSE;
+    }
+    InterlockedExchange(&g_CamSharedDmaOwner, 0);
+    for (int i = 0; i < 2; i++) {
+        if (g_CamSharedDmaVa[i] && g_CamSharedDmaSz) {
+            MmFreeContiguousMemorySpecifyCache(g_CamSharedDmaVa[i], g_CamSharedDmaSz, MmCached);
+            g_CamSharedDmaVa[i] = NULL;
+            g_CamSharedDmaPa[i] = 0ULL;
         }
     }
-    hw->dma_alloc_sz = sz;
-    return TRUE;
+    g_CamSharedDmaSz = 0U;
+}
+
+static BOOLEAN cam_stream_alloc_dma(CAM_STREAM_HW *hw) {
+    if (hw->dma_va[0] && hw->dma_va[1]) return TRUE;
+    uint32_t sz = (hw->raw_bytes + 4095U) & ~4095U;
+    LONG tag = (LONG)(hw->cam_idx + 1U);
+
+    /* 1. Fast path: borrow boot-reserved shared ping-pong DMA pool (immune to RAM fragmentation) */
+    if (g_CamSharedDmaVa[0] && g_CamSharedDmaVa[1] && g_CamSharedDmaSz >= sz) {
+        if (InterlockedCompareExchange(&g_CamSharedDmaOwner, tag, 0) == 0) {
+            for (int i = 0; i < 2; i++) {
+                RtlZeroMemory(g_CamSharedDmaVa[i], sz);
+                cam_dcache_clean_inv(g_CamSharedDmaVa[i], sz);
+                hw->dma_va[i] = g_CamSharedDmaVa[i];
+                hw->dma_pa[i] = g_CamSharedDmaPa[i];
+            }
+            hw->dma_alloc_sz = g_CamSharedDmaSz;
+            hw->dma_shared = TRUE;
+            return TRUE;
+        }
+    }
+
+    /* 2. Dynamic path (concurrent dual-cam or if boot prealloc failed) */
+    if (cam_alloc_contig_pair(sz, hw->dma_va, hw->dma_pa)) {
+        hw->dma_alloc_sz = sz;
+        hw->dma_shared = FALSE;
+        return TRUE;
+    }
+
+    /* 3. Camera-switch overlap grace window: wait up to 500ms for previous stream to release shared pool */
+    if (g_CamSharedDmaVa[0] && g_CamSharedDmaVa[1] && g_CamSharedDmaSz >= sz) {
+        for (uint32_t t = 0; t < 25U; t++) {
+            cam_sleep_ms(20U);
+            if (InterlockedCompareExchange(&g_CamSharedDmaOwner, tag, 0) == 0) {
+                for (int i = 0; i < 2; i++) {
+                    RtlZeroMemory(g_CamSharedDmaVa[i], sz);
+                    cam_dcache_clean_inv(g_CamSharedDmaVa[i], sz);
+                    hw->dma_va[i] = g_CamSharedDmaVa[i];
+                    hw->dma_pa[i] = g_CamSharedDmaPa[i];
+                }
+                hw->dma_alloc_sz = g_CamSharedDmaSz;
+                hw->dma_shared = TRUE;
+                return TRUE;
+            }
+        }
+    }
+    return FALSE;
 }
 
 static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
@@ -467,6 +564,15 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
     }
     if (hw->csiphy_va) {
         cam_csiphy8550_disable(hw->csiphy_va);
+    }
+    if (hw->dma_shared) {
+        /* Allow any in-flight VFE WM0 burst to drain before returning shared pool */
+        KeStallExecutionProcessor(200U);
+        hw->dma_va[0] = hw->dma_va[1] = NULL;
+        hw->dma_pa[0] = hw->dma_pa[1] = 0ULL;
+        hw->dma_alloc_sz = 0U;
+        hw->dma_shared = FALSE;
+        InterlockedExchange(&g_CamSharedDmaOwner, 0);
     }
 }
 

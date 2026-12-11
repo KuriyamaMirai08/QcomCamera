@@ -3,7 +3,7 @@ Signature   = "$WINDOWS NT$"
 Class       = Camera
 ClassGuid   = {ca3e7ab9-b4c3-4ae6-8251-579ef933890f}
 Provider    = %ManufacturerName%
-DriverVer   = 12/06/2026,4.4.4.0
+DriverVer   = 12/12/2026,4.4.5.1
 CatalogFile = QcomCamera.cat
 PnpLockdown = 1
 
