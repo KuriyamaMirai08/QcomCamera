@@ -20,6 +20,7 @@
 #include "camss_core.h"
 #include "camss_hw_sm8550.h"
 #include "camss_stream_sm8550.h"
+#include "camss_power_sm.h"
 
 #define CAM_POOL_TAG        'MACQ'
 #define CAM_WIDTH           1280U
@@ -54,12 +55,10 @@ static CAM_SM8550_BRINGUP g_CamBringup;
 static CAM_STREAM_HW      g_CamStream[2]; /* 0 = Rear S5KJN1, 1 = Front OV32D40 */
 static NTSTATUS           g_CamIrqConnectSt[2] = { STATUS_NOT_FOUND, STATUS_NOT_FOUND };
 static ULONG              g_CamIrqVec[2] = { 0, 0 };
-static KEVENT             g_CamHwReadyEvt;
 static KMUTEX             g_CamPowerLock;
-static LONG               g_CamHwReadyInit = 0;
-static LONG               g_CamProbeStarted = 0;
-static BOOLEAN            g_CamHwPowered = FALSE;
-static LONG               g_CamActiveStreams = 0;
+static LONG               g_CamSyncInit = 0;
+static BOOLEAN            g_CamSharedDmaPreallocOk = FALSE;
+static CAM_POWER_SM       g_CamPowerSm;
 
 static VOID CamWriteFileStr(PCWSTR Path, PCSTR Text, BOOLEAN Append)
 {
@@ -106,60 +105,102 @@ static VOID CamLogStreamState(PCSTR Ev, CAM_STREAM_HW *hw)
     }
 }
 
+static VOID CamInitStreamMetadata(VOID)
+{
+    /* Rear S5KJN1: CCI0 + CSIPHY3 + CSID_LITE0 + VFE_LITE0 */
+    g_CamStream[0].cam_idx    = 0U;
+    g_CamStream[0].csiphy_id  = 3U;
+    g_CamStream[0].raw_w      = CAM_REAR_RAW_W;
+    g_CamStream[0].raw_h      = CAM_REAR_RAW_H;
+    g_CamStream[0].raw_stride = CAM_REAR_RAW_STRIDE;
+    g_CamStream[0].raw_bytes  = CAM_REAR_RAW_BYTES;
+    g_CamStream[0].bayer_fmt  = CAM_BAYER_GRBG;
+
+    /* Front OV32D40: CCI1 + CSIPHY4 + CSID_LITE1 + VFE_LITE1 */
+    g_CamStream[1].cam_idx    = 1U;
+    g_CamStream[1].csiphy_id  = 4U;
+    g_CamStream[1].raw_w      = CAM_FRONT_RAW_W;
+    g_CamStream[1].raw_h      = CAM_FRONT_RAW_H;
+    g_CamStream[1].raw_stride = CAM_FRONT_RAW_STRIDE;
+    g_CamStream[1].raw_bytes  = CAM_FRONT_RAW_BYTES;
+    g_CamStream[1].bayer_fmt  = CAM_BAYER_BGGR;
+}
+
 static VOID CamUnmapStreamingMmio(VOID)
 {
     for (int i = 0; i < 2; i++) {
+        volatile uint8_t *csid = g_CamStream[i].csid_va;
+        g_CamStream[i].csid_va = NULL;
+        KeMemoryBarrier();
+        if (csid)                     { MmUnmapIoSpace((PVOID)csid, 0x1000U); }
         if (g_CamStream[i].cci_va)    { MmUnmapIoSpace((PVOID)g_CamStream[i].cci_va, SM8550_CAM_SZ_CCI); g_CamStream[i].cci_va = NULL; }
         if (g_CamStream[i].csiphy_va) { MmUnmapIoSpace((PVOID)g_CamStream[i].csiphy_va, 0x2000U); g_CamStream[i].csiphy_va = NULL; }
-        if (g_CamStream[i].csid_va)   { MmUnmapIoSpace((PVOID)g_CamStream[i].csid_va, 0x1000U); g_CamStream[i].csid_va = NULL; }
         if (g_CamStream[i].vfe_va)    { MmUnmapIoSpace((PVOID)g_CamStream[i].vfe_va, 0x1800U); g_CamStream[i].vfe_va = NULL; }
     }
 }
 
-static VOID CamMapStreamingMmio(VOID);
+static int CamMapStreamingMmio(VOID);
+static int CamBringupHardwareLocked(VOID);
+
+static int CamOpsPowerAndProbe(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    return CamBringupHardwareLocked();
+}
+
+static void CamOpsWakeSensors(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    cam_sm8550_wake_sensors();
+}
+
+static void CamOpsPowerDown(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    cam_sm8550_power_down();
+}
+
+static int CamOpsMapMmio(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    return CamMapStreamingMmio();
+}
+
+static void CamOpsUnmapMmio(void *ctx)
+{
+    UNREFERENCED_PARAMETER(ctx);
+    CamUnmapStreamingMmio();
+}
+
+static const CAM_POWER_OPS g_CamPowerOps = {
+    CamOpsPowerAndProbe,
+    CamOpsWakeSensors,
+    CamOpsPowerDown,
+    CamOpsMapMmio,
+    CamOpsUnmapMmio
+};
 
 static BOOLEAN CamPowerAcquire(VOID)
 {
+    if (!g_CamSyncInit) return FALSE;
     KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
-    if (!g_CamHwPowered) {
-        if ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
-            (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
-            /* CAMCC/TITAN_TOP stayed live; just re-enable sensor MCLKs & release RESET_N */
-            cam_sm8550_wake_sensors();
-            if (!g_CamStream[0].cci_va) {
-                CamMapStreamingMmio();
-            }
-            g_CamHwPowered = TRUE;
-        } else {
-            cam_sm8550_power_and_probe_ex(&g_CamBringup, NULL);
-            if ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
-                (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
-                if (!g_CamStream[0].cci_va) {
-                    CamMapStreamingMmio();
-                }
-                g_CamHwPowered = TRUE;
-            }
-        }
-    }
-    if (g_CamHwPowered) {
-        g_CamActiveStreams++;
-    }
-    BOOLEAN ok = g_CamHwPowered;
+    BOOLEAN ok = cam_power_sm_acquire(&g_CamPowerSm, &g_CamPowerOps, NULL) ? TRUE : FALSE;
     KeReleaseMutex(&g_CamPowerLock, FALSE);
     return ok;
 }
 
 static VOID CamPowerRelease(VOID)
 {
+    if (!g_CamSyncInit) return;
     KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
-    if (g_CamActiveStreams > 0) {
-        g_CamActiveStreams--;
-    }
-    if (g_CamActiveStreams == 0 && g_CamHwPowered) {
-        cam_sm8550_power_down();
-        g_CamHwPowered = FALSE;
-    }
+    CAM_HW_STATE prevState = g_CamPowerSm.hw_state;
+    cam_power_sm_release(&g_CamPowerSm, &g_CamPowerOps, NULL);
+    BOOLEAN enteredIdle = (prevState == CAM_HW_ACTIVE && g_CamPowerSm.hw_state == CAM_HW_IDLE_BUS_SAFE);
     KeReleaseMutex(&g_CamPowerLock, FALSE);
+    if (enteredIdle) {
+        CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam.log",
+                        "CAM_IDLE_STATE: sensors=RESET_N_LOW mclk=OFF (bus-safe)\r\n", TRUE);
+    }
 }
 
 static VOID CamFrameDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2)
@@ -175,36 +216,36 @@ static VOID CamFrameDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2
     }
 }
 
-static VOID CamMapStreamingMmio(VOID)
+static int CamMapStreamingMmio(VOID)
 {
     PHYSICAL_ADDRESS pa;
-    /* Rear S5KJN1: CCI0 + CSIPHY3 + CSID_LITE0 + VFE_LITE0 */
-    g_CamStream[0].cam_idx    = 0U;
-    g_CamStream[0].csiphy_id  = 3U;
-    g_CamStream[0].raw_w      = CAM_REAR_RAW_W;
-    g_CamStream[0].raw_h      = CAM_REAR_RAW_H;
-    g_CamStream[0].raw_stride = CAM_REAR_RAW_STRIDE;
-    g_CamStream[0].raw_bytes  = CAM_REAR_RAW_BYTES;
-    g_CamStream[0].bayer_fmt  = CAM_BAYER_GRBG;
+    volatile uint8_t *csid0, *csid1;
 
+    CamInitStreamMetadata();
+
+    /* Rear S5KJN1: CCI0 + CSIPHY3 + CSID_LITE0 + VFE_LITE0 */
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CCI0;       g_CamStream[0].cci_va    = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_CCI, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSIPHY3;    g_CamStream[0].csiphy_va = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x2000U, PAGE_READWRITE | PAGE_NOCACHE);
-    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSID_LITE0; g_CamStream[0].csid_va   = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_VFE_LITE0;  g_CamStream[0].vfe_va    = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1800U, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSID_LITE0; csid0                    = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
 
     /* Front OV32D40: CCI1 + CSIPHY4 + CSID_LITE1 + VFE_LITE1 */
-    g_CamStream[1].cam_idx    = 1U;
-    g_CamStream[1].csiphy_id  = 4U;
-    g_CamStream[1].raw_w      = CAM_FRONT_RAW_W;
-    g_CamStream[1].raw_h      = CAM_FRONT_RAW_H;
-    g_CamStream[1].raw_stride = CAM_FRONT_RAW_STRIDE;
-    g_CamStream[1].raw_bytes  = CAM_FRONT_RAW_BYTES;
-    g_CamStream[1].bayer_fmt  = CAM_BAYER_BGGR;
-
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CCI1;       g_CamStream[1].cci_va    = (volatile uint8_t *)MmMapIoSpaceEx(pa, SM8550_CAM_SZ_CCI, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSIPHY4;    g_CamStream[1].csiphy_va = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x2000U, PAGE_READWRITE | PAGE_NOCACHE);
-    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSID_LITE1; g_CamStream[1].csid_va   = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
     pa.QuadPart = (LONGLONG)SM8550_CAM_PA_VFE_LITE1;  g_CamStream[1].vfe_va    = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1800U, PAGE_READWRITE | PAGE_NOCACHE);
+    pa.QuadPart = (LONGLONG)SM8550_CAM_PA_CSID_LITE1; csid1                    = (volatile uint8_t *)MmMapIoSpaceEx(pa, 0x1000U, PAGE_READWRITE | PAGE_NOCACHE);
+
+    /* Publish csid_va last after barrier so CamCsidLiteIsr never sees half-initialized pointers. */
+    KeMemoryBarrier();
+    g_CamStream[0].csid_va = csid0;
+    g_CamStream[1].csid_va = csid1;
+
+    if (!g_CamStream[0].cci_va || !g_CamStream[0].csiphy_va || !g_CamStream[0].vfe_va || !g_CamStream[0].csid_va ||
+        !g_CamStream[1].cci_va || !g_CamStream[1].csiphy_va || !g_CamStream[1].vfe_va || !g_CamStream[1].csid_va) {
+        CamUnmapStreamingMmio();
+        return 0;
+    }
+    return 1;
 }
 
 static VOID CamSavePgmPreview(PCWSTR Path, const uint8_t *nv12, uint32_t w, uint32_t h)
@@ -319,28 +360,27 @@ static VOID CamSelfTestOne(uint32_t idx)
     CamLogStreamState("SELFTEST_STOP", hw);
 }
 
-static VOID CamProbeHardware(VOID)
+static int CamBringupHardwareLocked(VOID)
 {
     CHAR logBuf[1600];
 
     RtlZeroMemory(&g_CamBringup, sizeof(g_CamBringup));
-    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return;
+    if (KeGetCurrentIrql() != PASSIVE_LEVEL) return 0;
 
     cam_sm8550_power_and_probe_ex(&g_CamBringup, CamAppendCkpt);
 
-    if ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
-        (g_CamBringup.cpas_ahb & 0x80000001U) == 1U) {
-        CamMapStreamingMmio();
-    }
-    BOOLEAN sharedDmaOk = cam_stream_prealloc_shared_dma();
+    BOOLEAN busOk = ((g_CamBringup.camnoc_axi & 0x80000001U) == 1U &&
+                     (g_CamBringup.cpas_ahb & 0x80000001U) == 1U);
+    BOOLEAN sharedDmaOk = g_CamSharedDmaPreallocOk ? TRUE : cam_stream_prealloc_shared_dma();
+    g_CamSharedDmaPreallocOk = sharedDmaOk;
 
     BOOLEAN rearOk  = (g_CamBringup.rear_err == 0U && g_CamBringup.rear_id == 0x38E1U);
     BOOLEAN frontOk = (g_CamBringup.front_err == 0U && ((g_CamBringup.front_id >> 8) == 0x5632U));
 
     (VOID)RtlStringCbPrintfA(
         logBuf, sizeof(logBuf),
-        "=== WinQcomCamera v4.4.5 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Boot-Prealloc Shared DMA + 40-bit PA + SMMU Bypass Rear S5KJN1 + Front OV32D40) ===\r\n"
-        "RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
+        "=== WinQcomCamera v4.4.5 (SM8550 Titan780 Real HW MIPI CSI-2 AVStream Lazy-Bringup + Boot-Prealloc Shared DMA + 40-bit PA + SMMU Bypass) ===\r\n"
+        "LAZY_BRINGUP=1 BUS_OK=%u RPMH_MASK=0x%08x MMCX_HLVL=%u MXC_HLVL=%u\r\n"
         "GCC_BCR=0x%08x GCC_CAM_AHB=0x%08x GCC_CAM_XO=0x%08x GCC_HF_AXI=0x%08x\r\n"
         "TITAN_GDSC=0x%08x TITAN_CFG=0x%08x PLL0_MODE=0x%08x PLL2_MODE=0x%08x CCI_37M5=%u\r\n"
         "CPAS_AHB=0x%08x CAMNOC_AXI=0x%08x CCI0_CBCR=0x%08x CCI1_CBCR=0x%08x MCLK2=0x%08x MCLK4=0x%08x\r\n"
@@ -351,7 +391,7 @@ static VOID CamProbeHardware(VOID)
         "REAR_S5KJN1(CCI0_M1@0x10): probed=%u id=0x%04x err=0x%08x (exp=0x38E1)\r\n"
         "FRONT_OV32D40(CCI1_M1@0x10): probed=%u id=0x%06x err=0x%08x (exp=0x563244)\r\n"
         "AVSTREAM_FILTERS: Rear(1280x720 NV12 Real-HW) + Front(1280x720 NV12 Real-HW) REGISTERED\r\n",
-        g_CamBringup.rpmh_mask, g_CamBringup.mmcx_vlvl, g_CamBringup.mxc_vlvl,
+        busOk ? 1u : 0u, g_CamBringup.rpmh_mask, g_CamBringup.mmcx_vlvl, g_CamBringup.mxc_vlvl,
         g_CamBringup.gcc_bcr, g_CamBringup.gcc_ahb, g_CamBringup.gcc_xo, g_CamBringup.gcc_hf_axi,
         g_CamBringup.titan_gdscr, g_CamBringup.titan_cfg,
         g_CamBringup.pll0_mode, g_CamBringup.pll2_mode, g_CamBringup.cci_clk_37m5,
@@ -367,21 +407,7 @@ static VOID CamProbeHardware(VOID)
         frontOk ? 1u : 0u, g_CamBringup.front_id, g_CamBringup.front_err);
     CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam.log", logBuf, FALSE);
 
-    /* Put sensors into RESET_N LOW + gate external MCLK2/MCLK4 while idle (100% MMNOC/GDSC safe!) */
-    KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
-    if (g_CamActiveStreams == 0) {
-        cam_sm8550_power_down();
-        g_CamHwPowered = FALSE;
-        CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam.log",
-                        "CAM_IDLE_STATE: sensors=RESET_N_LOW mclk=OFF (bus-safe)\r\n", TRUE);
-    } else {
-        g_CamHwPowered = TRUE;
-    }
-    KeReleaseMutex(&g_CamPowerLock, FALSE);
-
-    if (g_CamHwReadyInit) {
-        KeSetEvent(&g_CamHwReadyEvt, IO_NO_INCREMENT, FALSE);
-    }
+    return busOk ? 1 : 0;
 }
 
 /* ---- Windows AVStream Capture Pin (1280x720 NV12 Real Hardware MIPI CSI-2) ---- */
@@ -445,12 +471,6 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
     CamAppendCkpt("PIN_STATE", (ctx->IsFront ? 0x100U : 0U) | (uint32_t)FromState, (uint32_t)ToState);
 
     if (ToState == KSSTATE_RUN && !ctx->Running) {
-        if (g_CamHwReadyInit) {
-            LARGE_INTEGER to;
-            to.QuadPart = -80000000LL; /* wait up to 8s for HW probe */
-            if (KeWaitForSingleObject(&g_CamHwReadyEvt, Executive, KernelMode, FALSE, &to) != STATUS_SUCCESS)
-                return STATUS_DEVICE_NOT_READY;
-        }
         if (!CamPowerAcquire()) {
             return STATUS_DEVICE_NOT_READY;
         }
@@ -710,15 +730,6 @@ static const PKSFILTER_DESCRIPTOR g_CamFilterDescs[] = {
     &g_FrontFilterDesc
 };
 
-static VOID CamProbeThread(PVOID Context)
-{
-    UNREFERENCED_PARAMETER(Context);
-    /* Wait 4s after PnP start so filesystem & RPMh settle, then bring up both cameras */
-    cam_sleep_ms(4000U);
-    CamProbeHardware();
-    PsTerminateSystemThread(STATUS_SUCCESS);
-}
-
 static VOID CamConnectCsidIrqs(PCM_RESOURCE_LIST Translated)
 {
     if (!Translated || Translated->Count == 0) return;
@@ -755,7 +766,7 @@ static VOID CamDisconnectCsidIrqs(VOID)
 {
     for (int i = 0; i < 2; i++) {
         if (g_CamStream[i].streaming) {
-            g_CamStream[i].active_pin = NULL;
+            (void)InterlockedExchangePointer(&g_CamStream[i].active_pin, NULL);
             cam_stream_hw_stop(&g_CamStream[i]);
         }
         if (g_CamStream[i].irq_obj) {
@@ -770,18 +781,21 @@ static VOID CamDeviceStop(PKSDEVICE Device, PIRP Irp)
 {
     UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(Irp);
-    CamDisconnectCsidIrqs();
-    if (g_CamHwReadyInit) {
+    if (g_CamSyncInit) {
         KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
-        if (g_CamHwPowered) {
-            cam_sm8550_power_down();
-            g_CamHwPowered = FALSE;
-        }
-        g_CamActiveStreams = 0;
+        cam_power_sm_mark_stopping(&g_CamPowerSm);
         KeReleaseMutex(&g_CamPowerLock, FALSE);
     }
-    CamUnmapStreamingMmio();
+    CamDisconnectCsidIrqs();
+    if (g_CamSyncInit) {
+        KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+        cam_power_sm_on_stop(&g_CamPowerSm, &g_CamPowerOps, NULL);
+        KeReleaseMutex(&g_CamPowerLock, FALSE);
+    } else {
+        CamUnmapStreamingMmio();
+    }
     cam_stream_free_all_dma(g_CamStream);
+    g_CamSharedDmaPreallocOk = FALSE;
 }
 
 static VOID CamDeviceSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To, DEVICE_POWER_STATE From)
@@ -789,17 +803,26 @@ static VOID CamDeviceSetPower(PKSDEVICE Device, PIRP Irp, DEVICE_POWER_STATE To,
     UNREFERENCED_PARAMETER(Device);
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(From);
-    if (To != PowerDeviceD0 && g_CamHwReadyInit) {
+    if (!g_CamSyncInit) return;
+
+    if (To != PowerDeviceD0) {
+        KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+        cam_power_sm_mark_d3_begin(&g_CamPowerSm);
+        KeReleaseMutex(&g_CamPowerLock, FALSE);
+
         for (int i = 0; i < 2; i++) {
             if (g_CamStream[i].streaming) {
                 cam_stream_hw_stop(&g_CamStream[i]);
             }
         }
+        KeFlushQueuedDpcs();
+
         KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
-        if (g_CamHwPowered) {
-            cam_sm8550_power_down();
-            g_CamHwPowered = FALSE;
-        }
+        cam_power_sm_on_d3(&g_CamPowerSm, &g_CamPowerOps, NULL);
+        KeReleaseMutex(&g_CamPowerLock, FALSE);
+    } else {
+        KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+        cam_power_sm_on_d0(&g_CamPowerSm);
         KeReleaseMutex(&g_CamPowerLock, FALSE);
     }
 }
@@ -812,20 +835,20 @@ static NTSTATUS CamDeviceStart(PKSDEVICE Device, PIRP Irp,
     UNREFERENCED_PARAMETER(Irp);
     UNREFERENCED_PARAMETER(UntranslatedResourceList);
 
-    if (InterlockedCompareExchange(&g_CamHwReadyInit, 1, 0) == 0) {
-        KeInitializeEvent(&g_CamHwReadyEvt, NotificationEvent, FALSE);
+    if (InterlockedCompareExchange(&g_CamSyncInit, 1, 0) == 0) {
         KeInitializeMutex(&g_CamPowerLock, 0U);
         RtlZeroMemory(g_CamStream, sizeof(g_CamStream));
+        cam_power_sm_init(&g_CamPowerSm);
     }
 
+    CamInitStreamMetadata();
+    /* Preserve boot-time contiguous ping-pong DMA reservation without touching CAMSS hardware. */
+    g_CamSharedDmaPreallocOk = cam_stream_prealloc_shared_dma();
     CamConnectCsidIrqs(TranslatedResourceList);
 
-    if (InterlockedCompareExchange(&g_CamProbeStarted, 1, 0) == 0) {
-        HANDLE hThread = NULL;
-        if (NT_SUCCESS(PsCreateSystemThread(&hThread, THREAD_ALL_ACCESS, NULL, NULL, NULL, CamProbeThread, NULL))) {
-            ZwClose(hThread);
-        }
-    }
+    KeWaitForSingleObject(&g_CamPowerLock, Executive, KernelMode, FALSE, NULL);
+    cam_power_sm_on_start(&g_CamPowerSm);
+    KeReleaseMutex(&g_CamPowerLock, FALSE);
     return STATUS_SUCCESS;
 }
 
@@ -855,5 +878,9 @@ static const KSDEVICE_DESCRIPTOR g_CamDeviceDesc = {
 
 NTSTATUS DriverEntry(PDRIVER_OBJECT DriverObject, PUNICODE_STRING RegistryPath)
 {
+    KeInitializeMutex(&g_CamPowerLock, 0U);
+    RtlZeroMemory(g_CamStream, sizeof(g_CamStream));
+    cam_power_sm_init(&g_CamPowerSm);
+    InterlockedExchange(&g_CamSyncInit, 1);
     return KsInitializeDriver(DriverObject, RegistryPath, &g_CamDeviceDesc);
 }
