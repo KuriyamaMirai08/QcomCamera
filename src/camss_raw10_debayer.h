@@ -34,111 +34,92 @@ static const uint8_t g_CamGammaLut[256] = {
     248,248,249,249,250,250,251,251,251,252,252,253,253,254,254,255
 };
 
-static __inline uint8_t cam_raw10_px8(const uint8_t *row, uint32_t x) {
-    /* Packed MIPI RAW10: every 4 pixels occupy 5 bytes; bytes 0..3 hold bits [9:2] */
-    return row[(x >> 2) * 5U + (x & 3U)];
+/* Each packed group contains four MSBs followed by four 2-bit tails. */
+static inline uint32_t cam_px10(const uint8_t *row, uint32_t x) {
+    const uint8_t *p = row + (x >> 2) * 5U;
+    return ((uint32_t)p[x & 3U] << 2) | ((p[4] >> (2U * (x & 3U))) & 3U);
 }
 
-static __inline uint8_t cam_clamp_u8(int32_t v) {
-    if (v < 0) return 0U;
-    if (v > 255) return 255U;
-    return (uint8_t)v;
+typedef struct { uint32_t r, g, b; } CAM_RGB;
+static inline CAM_RGB cam_cell(const uint8_t *p, uint32_t stride, uint32_t x, CAM_BAYER_FMT fmt) {
+    uint32_t a = cam_px10(p, x), b = cam_px10(p, x + 1);
+    uint32_t c = cam_px10(p + stride, x), d = cam_px10(p + stride, x + 1);
+    CAM_RGB v;
+    if (fmt == CAM_BAYER_GRBG) { v.r = b; v.g = (a + d + 1) / 2; v.b = c; }
+    else { v.r = d; v.g = (b + c + 1) / 2; v.b = a; }
+    return v;
+}
+
+/* Interpolate RGB together in three 20-bit lanes. A weighted sum is
+ * <= 1023 * 256 + 128, so no carry can enter the adjacent channel. */
+static inline uint64_t cam_pack(CAM_RGB v) {
+    return (uint64_t)v.r | ((uint64_t)v.g << 20) | ((uint64_t)v.b << 40);
+}
+static inline uint64_t cam_mix(uint64_t a, uint64_t b, uint32_t t) {
+    const uint64_t lanes = (1ULL << 40) | (1ULL << 20) | 1ULL;
+    return ((a * (256 - t) + b * t + lanes * 128) >> 8) & (lanes * 1023);
+}
+static inline uint64_t cam_line(const uint8_t *p, uint32_t stride, uint32_t sx,
+                                uint32_t nx, CAM_BAYER_FMT fmt, uint32_t t) {
+    return cam_mix(cam_pack(cam_cell(p, stride, sx, fmt)),
+                   cam_pack(cam_cell(p, stride, nx, fmt)), t);
+}
+static inline uint32_t cam_linear(uint32_t x) { return x > 64 ? x - 64 : 0; }
+static inline uint32_t cam_limit(uint32_t x, uint32_t lo, uint32_t hi) {
+    return x < lo ? lo : (x > hi ? hi : x);
+}
+static inline int32_t cam_gamma(uint32_t x, uint32_t gain) {
+    uint32_t i = (cam_linear(x) * gain + 512) >> 10;
+    return g_CamGammaLut[i > 255 ? 255 : i];
 }
 
 static inline void cam_debayer_raw10_to_nv12(
     const uint8_t *raw, uint32_t raw_w, uint32_t raw_h, uint32_t raw_stride,
     CAM_BAYER_FMT fmt, uint8_t *nv12_dst, uint32_t dst_w, uint32_t dst_h)
 {
-    if (!raw || !nv12_dst || raw_w < 4U || raw_h < 4U || dst_w < 2U || dst_h < 2U) return;
+    if (!raw || !nv12_dst || raw_w < 4 || raw_h < 4 || raw_w > 16384 || raw_h > 16384 ||
+        (raw_w & 3) || (raw_h & 1) || raw_stride < raw_w / 4 * 5 ||
+        dst_w < 2 || dst_h < 2 || (dst_w & 1) || (dst_h & 1) ||
+        dst_w > raw_w / 2 || dst_h > raw_h / 2) return;
 
-    /* Quick 32x18 grid sample to compute auto-gain & simple gray-world AWB */
-    uint64_t sum_r = 1, sum_g = 1, sum_b = 1;
-    uint32_t samples = 0;
-    const int32_t blk = 16; /* 64 in 10-bit = 16 in top-8-bit */
-    for (uint32_t gy = 1U; gy < 17U; gy++) {
-        uint32_t sy = ((gy * raw_h) / 18U) & ~1U;
-        const uint8_t *r0 = raw + (size_t)sy * raw_stride;
-        const uint8_t *r1 = r0 + raw_stride;
-        for (uint32_t gx = 1U; gx < 31U; gx++) {
-            uint32_t sx = ((gx * raw_w) / 32U) & ~1U;
-            int32_t p00 = (int32_t)cam_raw10_px8(r0, sx)      - blk;
-            int32_t p01 = (int32_t)cam_raw10_px8(r0, sx + 1U) - blk;
-            int32_t p10 = (int32_t)cam_raw10_px8(r1, sx)      - blk;
-            int32_t p11 = (int32_t)cam_raw10_px8(r1, sx + 1U) - blk;
-            if (p00 < 0) p00 = 0;
-            if (p01 < 0) p01 = 0;
-            if (p10 < 0) p10 = 0;
-            if (p11 < 0) p11 = 0;
-            if (fmt == CAM_BAYER_GRBG) {
-                sum_g += (uint64_t)(p00 + p11);
-                sum_r += (uint64_t)(p01 * 2);
-                sum_b += (uint64_t)(p10 * 2);
-            } else {
-                sum_b += (uint64_t)(p00 * 2);
-                sum_g += (uint64_t)(p01 + p10);
-                sum_r += (uint64_t)(p11 * 2);
-            }
-            samples++;
+    uint64_t r = 1, g = 1, b = 1;
+    for (uint32_t y = 1; y < 17; y++) {
+        const uint8_t *p = raw + (size_t)((y * raw_h / 18) & ~1U) * raw_stride;
+        for (uint32_t x = 1; x < 31; x++) {
+            CAM_RGB v = cam_cell(p, raw_stride, (x * raw_w / 32) & ~1U, fmt);
+            r += cam_linear(v.r); g += cam_linear(v.g); b += cam_linear(v.b);
         }
     }
-    uint32_t avg_g = (uint32_t)(sum_g / ((uint64_t)samples * 2ULL + 1ULL));
-    /* Target linear mean ~64 (after 2.2 gamma -> ~136 mid-gray) */
-    uint32_t gain_g = (avg_g >= 4U) ? ((64U * 256U) / avg_g) : (16U * 256U);
-    if (gain_g < 256U) gain_g = 256U;
-    if (gain_g > 12U * 256U) gain_g = 12U * 256U;
-    uint32_t gain_r = (uint32_t)((gain_g * sum_g) / (sum_r + 1ULL));
-    uint32_t gain_b = (uint32_t)((gain_g * sum_g) / (sum_b + 1ULL));
-    if (gain_r < gain_g / 2U) gain_r = gain_g / 2U;
-    if (gain_r > gain_g * 3U) gain_r = gain_g * 3U;
-    if (gain_b < gain_g / 2U) gain_b = gain_g / 2U;
-    if (gain_b > gain_g * 3U) gain_b = gain_g * 3U;
-
-    uint8_t *y_plane  = nv12_dst;
-    uint8_t *uv_plane = nv12_dst + (size_t)dst_w * dst_h;
-    uint32_t step_x = ((raw_w - 2U) << 16) / dst_w;
-    uint32_t step_y = ((raw_h - 2U) << 16) / dst_h;
-
-    for (uint32_t dy = 0; dy < dst_h; dy++) {
-        uint32_t sy = ((dy * step_y) >> 16) & ~1U;
-        const uint8_t *r0 = raw + (size_t)sy * raw_stride;
-        const uint8_t *r1 = r0 + raw_stride;
-        uint8_t *y_row  = y_plane + (size_t)dy * dst_w;
-        uint8_t *uv_row = ((dy & 1U) == 0U) ? (uv_plane + (size_t)(dy >> 1) * dst_w) : NULL;
-
-        uint32_t fx = 0;
-        for (uint32_t dx = 0; dx < dst_w; dx++, fx += step_x) {
-            uint32_t sx = (fx >> 16) & ~1U;
-            int32_t p00 = (int32_t)cam_raw10_px8(r0, sx)      - blk;
-            int32_t p01 = (int32_t)cam_raw10_px8(r0, sx + 1U) - blk;
-            int32_t p10 = (int32_t)cam_raw10_px8(r1, sx)      - blk;
-            int32_t p11 = (int32_t)cam_raw10_px8(r1, sx + 1U) - blk;
-            if (p00 < 0) p00 = 0;
-            if (p01 < 0) p01 = 0;
-            if (p10 < 0) p10 = 0;
-            if (p11 < 0) p11 = 0;
-
-            int32_t r_lin, g_lin, b_lin;
-            if (fmt == CAM_BAYER_GRBG) {
-                g_lin = (p00 + p11) >> 1; r_lin = p01; b_lin = p10;
-            } else {
-                b_lin = p00; g_lin = (p01 + p10) >> 1; r_lin = p11;
+    uint32_t gg = cam_limit((256U * 256U * 480U) / (uint32_t)g, 256, 8 * 256);
+    uint32_t gr = cam_limit((uint32_t)(gg * g / r), gg / 2, gg * 3);
+    uint32_t gb = cam_limit((uint32_t)(gg * g / b), gg / 2, gg * 3);
+    uint32_t step_x = (raw_w << 15) / dst_w, step_y = (raw_h << 15) / dst_h;
+    uint8_t *uv = nv12_dst + (size_t)dst_w * dst_h;
+    for (uint32_t y = 0; y < dst_h; y += 2) {
+        for (uint32_t x = 0; x < dst_w; x += 2) {
+            int32_t u = 0, v = 0;
+            for (uint32_t j = 0; j < 2; ++j) {
+                uint32_t fy = (y+j) * step_y + (step_y - 65536) / 2;
+                const uint8_t *p = raw + (size_t)(fy >> 16) * 2 * raw_stride;
+                const uint8_t *q = (fy >> 16) + 1 < raw_h / 2 ? p + 2 * raw_stride : p;
+                for (uint32_t i = 0; i < 2; ++i) {
+                    uint32_t fx = (x+i) * step_x + (step_x - 65536) / 2;
+                    uint32_t sx = (fx >> 16) * 2, nx = sx + 2 < raw_w ? sx + 2 : sx;
+                    uint32_t t = (fx >> 8) & 255;
+                    uint64_t a = cam_line(p, raw_stride, sx, nx, fmt, t);
+                    uint64_t z = cam_line(q, raw_stride, sx, nx, fmt, t);
+                    uint64_t rgb = cam_mix(a, z, (fy >> 8) & 255);
+                    int32_t rr = cam_gamma(rgb & 1023, gr);
+                    int32_t green = cam_gamma((rgb >> 20) & 1023, gg);
+                    int32_t bb = cam_gamma((rgb >> 40) & 1023, gb);
+                    nv12_dst[(size_t)(y+j)*dst_w+x+i] = (uint8_t)(16 + ((66*rr + 129*green + 25*bb + 128) >> 8));
+                    u += -38*rr - 74*green + 112*bb;
+                    v += 112*rr - 94*green - 18*bb;
+                }
             }
-
-            uint8_t r8 = g_CamGammaLut[cam_clamp_u8((int32_t)(((uint32_t)r_lin * gain_r) >> 8))];
-            uint8_t g8 = g_CamGammaLut[cam_clamp_u8((int32_t)(((uint32_t)g_lin * gain_g) >> 8))];
-            uint8_t b8 = g_CamGammaLut[cam_clamp_u8((int32_t)(((uint32_t)b_lin * gain_b) >> 8))];
-
-            int32_t yv = ((66 * r8 + 129 * g8 + 25 * b8 + 128) >> 8) + 16;
-            y_row[dx] = cam_clamp_u8(yv);
-
-            if (uv_row && ((dx & 1U) == 0U)) {
-                int32_t uv = ((-38 * r8 - 74 * g8 + 112 * b8 + 128) >> 8) + 128;
-                int32_t vv = ((112 * r8 - 94 * g8 - 18 * b8 + 128) >> 8) + 128;
-                uv_row[dx]      = cam_clamp_u8(uv);
-                uv_row[dx + 1U] = cam_clamp_u8(vv);
-            }
+            *uv++ = (uint8_t)((128*1024 + u + 512) >> 10);
+            *uv++ = (uint8_t)((128*1024 + v + 512) >> 10);
         }
     }
 }
-
-#endif /* CAMSS_RAW10_DEBAYER_H */
+#endif
