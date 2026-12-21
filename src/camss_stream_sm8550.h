@@ -107,6 +107,7 @@ typedef struct _CAM_STREAM_HW {
     uint32_t           dma_alloc_sz;
     BOOLEAN            dma_shared;
 
+    EX_RUNDOWN_REF     readers;
     volatile LONG      streaming;
     volatile LONG      rst_done;
     volatile uint32_t  active_buf;    /* buffer currently being filled by VFE_LITE */
@@ -412,8 +413,8 @@ static BOOLEAN cam_stream_alloc_dma(CAM_STREAM_HW *hw) {
 }
 
 static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
-    if (!hw || !hw->cci_va || !hw->csiphy_va || !hw->csid_va || !hw->vfe_va) return FALSE;
-    if (InterlockedCompareExchange(&hw->streaming, 1, 0) != 0) return TRUE;
+    if (!hw || !hw->irq_obj || !hw->cci_va || !hw->csiphy_va || !hw->csid_va || !hw->vfe_va) return FALSE;
+    if (InterlockedCompareExchange(&hw->streaming, 1, 0) != 0) return FALSE;
     if (!cam_stream_alloc_dma(hw)) {
         InterlockedExchange(&hw->streaming, 0);
         return FALSE;
@@ -540,10 +541,30 @@ static BOOLEAN cam_stream_hw_start(CAM_STREAM_HW *hw) {
     return TRUE;
 }
 
-static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
-    if (!hw) return;
-    if (InterlockedCompareExchange(&hw->streaming, 0, 1) == 0) return;
+/* Run under the CSID interrupt lock. Stop every source before making the
+ * ISR ignore the device. Do not wait for CCI or DMA at interrupt level. */
+static BOOLEAN cam_quiesce_irq(PVOID context) {
+    CAM_STREAM_HW *hw = (CAM_STREAM_HW *)context;
+    volatile uint8_t *csid = hw->csid_va;
+    if (!hw->streaming) return FALSE;
+    if (csid) {
+        cam_wr32(csid, CSID780_BUF_DONE_IRQ_MASK, 0U);
+        cam_wr32(csid, CSID780_RDI0_IRQ_MASK, 0U);
+        cam_wr32(csid, CSID780_RX_IRQ_MASK, 0U);
+        cam_wr32(csid, CSID780_TOP_IRQ_MASK, 0U);
+        cam_wr32(csid, CSID780_BUF_DONE_IRQ_CLEAR, cam_rd32(csid, CSID780_BUF_DONE_IRQ_STATUS));
+        cam_wr32(csid, CSID780_RDI0_IRQ_CLEAR, cam_rd32(csid, CSID780_RDI0_IRQ_STATUS));
+        cam_wr32(csid, CSID780_RX_IRQ_CLEAR, cam_rd32(csid, CSID780_RX_IRQ_STATUS));
+        cam_wr32(csid, CSID780_TOP_IRQ_CLEAR, cam_rd32(csid, CSID780_TOP_IRQ_STATUS));
+        cam_wr32(csid, CSID780_IRQ_CMD, 1U);
+        (void)cam_rd32(csid, CSID780_TOP_IRQ_MASK);
+    }
+    InterlockedExchange(&hw->streaming, 0);
+    return TRUE;
+}
 
+static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
+    if (!hw || !hw->irq_obj || !hw->streaming) return;
     if (hw->cci_va) {
         if (hw->cam_idx == 0U) {
             (void)cam_cci2_write_reg(hw->cci_va, 1U, 0x10U, 0x0100U, 0x0000U, 1U);
@@ -557,10 +578,12 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
     if (hw->vfe_va) {
         cam_wr32(hw->vfe_va, VFE780_BUS_WM0_CFG, 0U);
     }
+    /* Keep acknowledging interrupts until the sensor and write master stop. */
+    if (!KeSynchronizeExecution(hw->irq_obj, cam_quiesce_irq, hw)) return;
+    ExWaitForRundownProtectionRelease(&hw->readers);
     if (hw->csid_va) {
         cam_wr32(hw->csid_va, CSID780_RDI0_CTRL, 0U);
         cam_wr32(hw->csid_va, CSID780_RDI0_CFG0, 0U);
-        cam_wr32(hw->csid_va, CSID780_BUF_DONE_IRQ_MASK, 0U);
     }
     if (hw->csiphy_va) {
         cam_csiphy8550_disable(hw->csiphy_va);
@@ -574,6 +597,7 @@ static void cam_stream_hw_stop(CAM_STREAM_HW *hw) {
         hw->dma_shared = FALSE;
         InterlockedExchange(&g_CamSharedDmaOwner, 0);
     }
+    ExReInitializeRundownProtection(&hw->readers);
 }
 
 /* Strictly hardware-interrupt-driven CSID_LITE ISR (zero polling!) */
@@ -613,6 +637,7 @@ static BOOLEAN CamCsidLiteIsr(PKINTERRUPT Interrupt, PVOID ServiceContext) {
             cam_wr32(hw->vfe_va, VFE780_BUS_WM0_IMAGE_ADDR, (uint32_t)(hw->dma_pa[next_idx] >> 8));
             cam_wr32(csid, CSID780_RUP_AUP_CMD, CSID780_RUP_AUP_RDI0);
         }
+        KeMemoryBarrier();
         hw->hw_frames++;
         KeInsertQueueDpc(&hw->frame_dpc, NULL, NULL);
     }

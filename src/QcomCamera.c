@@ -46,6 +46,7 @@ typedef struct _CAM_PIN_CTX {
     BOOLEAN        IsFront;
     BOOLEAN        Running;
     ULONG          DeliveredFrames;
+    uint8_t       *Snapshot;
     CAM_STREAM_HW *Hw;
 } CAM_PIN_CTX;
 
@@ -95,19 +96,12 @@ static VOID CamAppendCkpt(PCSTR Tag, uint32_t A, uint32_t B)
 static VOID CamLogStreamState(PCSTR Ev, CAM_STREAM_HW *hw)
 {
     CHAR line[320];
-    uint32_t b0 = 0, b1 = 0;
-    if (hw && hw->dma_va[hw->ready_buf & 1U]) {
-        const uint8_t *p = hw->dma_va[hw->ready_buf & 1U];
-        b0 = ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16) | ((uint32_t)p[2] << 8) | p[3];
-        b1 = ((uint32_t)p[4] << 24) | ((uint32_t)p[5] << 16) | ((uint32_t)p[6] << 8) | p[7];
-    }
     if (!hw) return;
     if (NT_SUCCESS(RtlStringCbPrintfA(
             line, sizeof(line),
-            "[CAM_STREAM] %s cam=%u csid_ver=0x%08x smmu_cb=0x%x wr_ok=%u wr_err=0x%08x isr=%u hw_frames=%u rx_irq=0x%08x rdi_irq=0x%08x pa0=0x%llx raw=0x%08x_%08x\r\n",
-            Ev, hw->cam_idx, hw->csid_ver, g_CamSmmuCb, hw->sensor_wr_ok, hw->sensor_wr_err,
-            hw->isr_count, hw->hw_frames, hw->rx_irq_last, hw->rdi_irq_last,
-            (unsigned long long)hw->dma_pa[0], b0, b1))) {
+            "[CAM_STREAM] %s cam=%u uptime_ms=%llu wr_ok=%u wr_err=0x%08x isr=%u hw_frames=%u rx_irq=0x%08x rdi_irq=0x%08x\r\n",
+            Ev, hw->cam_idx, KeQueryInterruptTime() / 10000ULL, hw->sensor_wr_ok, hw->sensor_wr_err,
+            hw->isr_count, hw->hw_frames, hw->rx_irq_last, hw->rdi_irq_last))) {
         CamWriteFileStr(L"\\??\\C:\\Users\\Public\\winsheng_cam_stream.log", line, TRUE);
     }
 }
@@ -175,8 +169,9 @@ static VOID CamFrameDpc(PKDPC Dpc, PVOID DeferredContext, PVOID Arg1, PVOID Arg2
     UNREFERENCED_PARAMETER(Arg1);
     UNREFERENCED_PARAMETER(Arg2);
 
-    if (hw && hw->streaming && hw->active_pin) {
-        KsPinAttemptProcessing((PKSPIN)hw->active_pin, TRUE);
+    PKSPIN pin = hw ? (PKSPIN)InterlockedCompareExchangePointer(&hw->active_pin, NULL, NULL) : NULL;
+    if (pin && hw->streaming) {
+        KsPinAttemptProcessing(pin, TRUE);
     }
 }
 
@@ -411,6 +406,12 @@ static NTSTATUS CamPinCreate(PKSPIN Pin, PIRP Irp)
     ctx->Running = FALSE;
     ctx->DeliveredFrames = 0;
     ctx->Hw = &g_CamStream[isFront ? 1 : 0];
+    ctx->Snapshot = (uint8_t *)ExAllocatePool2(POOL_FLAG_NON_PAGED,
+        isFront ? CAM_FRONT_RAW_BYTES : CAM_REAR_RAW_BYTES, CAM_POOL_TAG);
+    if (!ctx->Snapshot) {
+        ExFreePoolWithTag(ctx, CAM_POOL_TAG);
+        return STATUS_INSUFFICIENT_RESOURCES;
+    }
     Pin->Context = ctx;
     CamLogStreamState("PIN_CREATE", ctx->Hw);
     return STATUS_SUCCESS;
@@ -423,12 +424,13 @@ static NTSTATUS CamPinClose(PKSPIN Pin, PIRP Irp)
     if (ctx) {
         if (ctx->Running && ctx->Hw) {
             ctx->Running = FALSE;
-            ctx->Hw->active_pin = NULL;
+            (void)InterlockedCompareExchangePointer(&ctx->Hw->active_pin, NULL, Pin);
             cam_stream_hw_stop(ctx->Hw);
             KeFlushQueuedDpcs();
             CamLogStreamState("CLOSE", ctx->Hw);
             CamPowerRelease();
         }
+        ExFreePoolWithTag(ctx->Snapshot, CAM_POOL_TAG);
         ExFreePoolWithTag(ctx, CAM_POOL_TAG);
         Pin->Context = NULL;
     }
@@ -446,25 +448,29 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
         if (g_CamHwReadyInit) {
             LARGE_INTEGER to;
             to.QuadPart = -80000000LL; /* wait up to 8s for HW probe */
-            (VOID)KeWaitForSingleObject(&g_CamHwReadyEvt, Executive, KernelMode, FALSE, &to);
+            if (KeWaitForSingleObject(&g_CamHwReadyEvt, Executive, KernelMode, FALSE, &to) != STATUS_SUCCESS)
+                return STATUS_DEVICE_NOT_READY;
         }
         if (!CamPowerAcquire()) {
             return STATUS_DEVICE_NOT_READY;
         }
         ctx->DeliveredFrames = 0;
-        ctx->Hw->active_pin = Pin;
+        if (InterlockedCompareExchangePointer(&ctx->Hw->active_pin, Pin, NULL) != NULL) {
+            CamPowerRelease();
+            return STATUS_DEVICE_BUSY;
+        }
         ctx->Running = TRUE;
         BOOLEAN started = cam_stream_hw_start(ctx->Hw);
         CamLogStreamState(started ? "START" : "START_FAIL", ctx->Hw);
         if (!started) {
             ctx->Running = FALSE;
-            ctx->Hw->active_pin = NULL;
+            (void)InterlockedCompareExchangePointer(&ctx->Hw->active_pin, NULL, Pin);
             CamPowerRelease();
             return STATUS_INSUFFICIENT_RESOURCES;
         }
     } else if (ToState != KSSTATE_RUN && ctx->Running) {
         ctx->Running = FALSE;
-        ctx->Hw->active_pin = NULL;
+        (void)InterlockedCompareExchangePointer(&ctx->Hw->active_pin, NULL, Pin);
         cam_stream_hw_stop(ctx->Hw);
         KeFlushQueuedDpcs();
         CamLogStreamState("STOP", ctx->Hw);
@@ -473,7 +479,7 @@ static NTSTATUS CamPinSetDeviceState(PKSPIN Pin, KSSTATE ToState, KSSTATE FromSt
     return STATUS_SUCCESS;
 }
 
-static NTSTATUS CamPinProcess(PKSPIN Pin)
+static NTSTATUS CamProcessFrame(PKSPIN Pin)
 {
     CAM_PIN_CTX *ctx = (CAM_PIN_CTX *)Pin->Context;
     PKSSTREAM_POINTER leading;
@@ -487,6 +493,7 @@ static NTSTATUS CamPinProcess(PKSPIN Pin)
         return STATUS_PENDING;
     }
 
+    KeMemoryBarrier();
     uint32_t ridx = hw->ready_buf & 1U;
     if (!hw->dma_va[ridx]) return STATUS_PENDING;
 
@@ -495,8 +502,15 @@ static NTSTATUS CamPinProcess(PKSPIN Pin)
 
     if (leading->OffsetOut.Remaining >= CAM_NV12_SIZE && leading->OffsetOut.Data != NULL) {
         cam_dcache_clean_inv(hw->dma_va[ridx], hw->raw_bytes);
+        /* Only the copy must finish before DMA reclaims this slot. */
+        RtlCopyMemory(ctx->Snapshot, hw->dma_va[ridx], hw->raw_bytes);
+        KeMemoryBarrier();
+        if (!hw->streaming || curHw != hw->hw_frames || ridx == hw->active_buf) {
+            KsStreamPointerUnlock(leading, FALSE);
+            return STATUS_PENDING;
+        }
         cam_debayer_raw10_to_nv12(
-            hw->dma_va[ridx], hw->raw_w, hw->raw_h, hw->raw_stride,
+            ctx->Snapshot, hw->raw_w, hw->raw_h, hw->raw_stride,
             hw->bayer_fmt, (uint8_t *)leading->OffsetOut.Data, CAM_WIDTH, CAM_HEIGHT);
         BOOLEAN first = (ctx->DeliveredFrames == 0U);
         ctx->DeliveredFrames = curHw;
@@ -522,6 +536,17 @@ static NTSTATUS CamPinProcess(PKSPIN Pin)
     }
     KsStreamPointerUnlock(leading, FALSE);
     return STATUS_PENDING;
+}
+
+static NTSTATUS CamPinProcess(PKSPIN Pin)
+{
+    CAM_PIN_CTX *ctx = (CAM_PIN_CTX *)Pin->Context;
+    CAM_STREAM_HW *hw = ctx ? ctx->Hw : NULL;
+    if (!hw || !ctx->Running || !hw->streaming || !ExAcquireRundownProtection(&hw->readers))
+        return STATUS_PENDING;
+    NTSTATUS status = CamProcessFrame(Pin);
+    ExReleaseRundownProtection(&hw->readers);
+    return status;
 }
 
 static NTSTATUS CamPinIntersect(PVOID Context, PIRP Irp, PKSP_PIN PinInstance,
@@ -705,6 +730,7 @@ static VOID CamConnectCsidIrqs(PCM_RESOURCE_LIST Translated)
         if (d->Type != CmResourceTypeInterrupt) continue;
 
         CAM_STREAM_HW *hw = &g_CamStream[irqIdx];
+        ExInitializeRundownProtection(&hw->readers);
         KeInitializeSpinLock(&hw->lock);
         KeInitializeDpc(&hw->frame_dpc, CamFrameDpc, hw);
         g_CamIrqVec[irqIdx] = d->u.Interrupt.Vector;
